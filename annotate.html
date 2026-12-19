@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Fancam Solo · 主角标注</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101419;color:#f2f5f7;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1100px;margin:auto;padding:22px}header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:20px}h1{margin:0;font-size:23px;letter-spacing:-.5px}
+h1 span{color:#82edc5}h2{font-size:16px;margin:0 0 8px}p{color:#aab8c4;margin:6px 0 12px;font-size:14px}
+section{display:grid;grid-template-columns:minmax(0,1fr) 344px;gap:20px}
+article{background:#1a2129;border:1px solid #2a343e;border-radius:14px;padding:16px;margin-bottom:12px}
+button,.file{cursor:pointer;border:1px solid #384554;color:inherit;background:#27313d;border-radius:8px;padding:9px 13px;font:600 14px system-ui}
+button:hover,.file:hover{border-color:#92afc5}button:disabled{opacity:.42;cursor:default}
+#keep.active,#export{color:#072b21;background:#82edc5}#drop.active{background:#ff9186;color:#321411}
+#export{width:100%;padding:13px}#status{min-height:2.8em;color:#b7d6ef}
+#stage{background:#080b0e;min-height:340px;height:min(68vh,760px);display:grid;place-items:center;border-radius:14px;overflow:hidden}
+#frame{max-width:100%;position:relative;line-height:0;cursor:crosshair}
+video{display:block;max-width:100%;max-height:min(68vh,760px);pointer-events:none}
+.dot{position:absolute;transform:translate(-50%,-50%);width:16px;height:16px;border-radius:50%;background:#52f6a7;border:2px solid white;box-shadow:0 0 0 1px #112;pointer-events:none}
+.dot.red{background:#ff584a}
+#seek{width:100%;accent-color:#82edc5;margin:18px 0 10px}
+#clock{margin-left:auto;font-variant-numeric:tabular-nums}
+.list{max-height:160px;overflow:auto}.list .row{margin-top:6px}.list button:first-child{flex:1;text-align:left;font-size:13px}
+@media(max-width:820px){section{grid-template-columns:1fr}main{padding:12px}#stage{height:48vh;min-height:200px}video{max-height:48vh}}
+</style>
+<main>
+<header><h1><span>Fancam Solo</span>　主角标注</h1>
+<label class="file">打开本地视频<input type="file" id="file" accept="video/*" hidden></label></header>
+<section>
+<div>
+<div id="stage"><div id="frame"><video id="video" playsinline preload="metadata"></video></div></div>
+<input aria-label="播放位置" type="range" id="seek" value="0" min="0" max="1" step=".001" disabled>
+<div class="row"><button id="play">播放</button><button id="prev">−0.1 秒</button><button id="next">+0.1 秒</button><output id="clock">0.000 s</output></div>
+<p id="status" role="status">视频只在浏览器中打开。标注结束后下载 JSON，再用 Python 处理视频。</p>
+</div>
+<aside>
+<article>
+<h2>1　点选主角</h2>
+<p>暂停在人物清晰的一帧。点主角的头、胸口或腿部，再点需要排除的旁人。右键也能添加排除点。</p>
+<div class="row"><button id="keep" class="active">＋ 保留</button><button id="drop">− 排除</button><button id="undo">撤销一点</button></div>
+</article>
+<article>
+<h2>2　检查标记帧</h2>
+<p>换位或遮挡后，可在新位置继续标记同一人。点击下方时间返回该帧。</p>
+<div id="anchors" class="list"></div>
+</article>
+<article>
+<h2>3　遮挡修补（可选）</h2>
+<p>把遮挡前最后清晰的一帧设为起点，恢复清晰的第一帧设为终点。仅在另存修补版时使用。</p>
+<div class="row"><button id="start">标起点</button><button id="end">标终点</button><output id="pending"></output></div>
+<div id="gaps" class="list"></div>
+</article>
+<button id="export" disabled>下载 points.json</button>
+</aside>
+</section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const video = $("video");
+let anchors = [], bridges = [], start = null, mode = "keep", url = null;
+const now = () => Math.round(video.currentTime * 1e6) / 1e6;
+const stamp = n => n.toFixed(3) + " s";
+const message = s => $("status").textContent = s;
+const current = () => anchors.find(a => Math.abs(a.time - now()) < .001);
+function ready() {
+  if (video.readyState < 2 || !Number.isFinite(video.duration)) {
+    message("请先打开可播放的视频。");
+    return false;
+  }
+  if (video.ended || now() >= video.duration) {
+    message("已到片尾，请稍向前移动。");
+    return false;
+  }
+  return true;
+}
+function update() {
+  $("clock").textContent = stamp(now());
+  $("seek").value = video.currentTime;
+  document.querySelectorAll(".dot").forEach(el => el.remove());
+  if (!video.paused) return;
+  for (const p of current()?.points || []) {
+    const mark = document.createElement("i");
+    mark.className = p.mode === "keep" ? "dot" : "dot red";
+    mark.style.left = 100 * p.x + "%";
+    mark.style.top = 100 * p.y + "%";
+    $("frame").append(mark);
+  }
+}
+function go(t) {
+  if (!Number.isFinite(video.duration)) return;
+  video.pause();
+  video.currentTime = Math.min(video.duration, Math.max(0, t));
+  update();
+}
+function row(parent, text, time, remove) {
+  const div = document.createElement("div");
+  div.className = "row";
+  for (const [label, action] of [[text, () => go(time)], ["删除", remove]]) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = action;
+    div.append(b);
+  }
+  $(parent).append(div);
+}
+function render() {
+  $("anchors").replaceChildren();
+  $("gaps").replaceChildren();
+  anchors.sort((a,b) => a.time - b.time);
+  anchors.forEach((a,i) => {
+    const count = a.points.filter(p => p.mode === "keep").length;
+    row("anchors", stamp(a.time) + "　+" + count + "　−" + (a.points.length-count), a.time,
+      () => { anchors.splice(i,1); render(); });
+  });
+  bridges.sort((a,b) => a[0] - b[0]);
+  bridges.forEach(([a,b],i) => row("gaps",stamp(a) + " – " + stamp(b),a,
+    () => { bridges.splice(i,1); render(); }));
+  $("pending").textContent = start === null ? "" : stamp(start);
+  $("export").disabled = !anchors.length;
+  update();
+}
+$("file").onchange = e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file || ((anchors.length || bridges.length) && !confirm("打开新视频将清空本页标注，确定继续？"))) return;
+  video.pause();
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(file);
+  video.src = url;
+  anchors = []; bridges = []; start = null;
+  $("seek").disabled = true;
+  render();
+  message(file.name);
+};
+video.onloadedmetadata = () => {
+  $("seek").max = video.duration;
+  $("seek").disabled = false;
+  update();
+};
+video.onerror = () => message("浏览器无法打开视频，请先转为 H.264 MP4。");
+video.onplay = () => { $("play").textContent = "暂停"; update(); };
+video.onpause = () => { $("play").textContent = "播放"; update(); };
+video.ontimeupdate = video.onseeked = update;
+$("seek").oninput = e => go(Number(e.target.value));
+$("play").onclick = () => {
+  if (video.src && video.paused) video.play().catch(() => message("请检查视频格式"));
+  else video.pause();
+};
+$("prev").onclick = () => go(now() - .1);
+$("next").onclick = () => go(now() + .1);
+for (const type of ["keep", "drop"]) {
+  $(type).onclick = () => {
+    mode = type;
+    for (const name of ["keep", "drop"]) $(name).classList.toggle("active", name === mode);
+  };
+}
+$("frame").oncontextmenu = e => e.preventDefault();
+$("frame").onpointerdown = e => {
+  if (!ready() || video.seeking || ![0,2].includes(e.button)) return;
+  video.pause();
+  const bounds = video.getBoundingClientRect();
+  const x = (e.clientX - bounds.left) / bounds.width;
+  const y = (e.clientY - bounds.top) / bounds.height;
+  if (x < 0 || y < 0 || x > 1 || y > 1) return;
+  let a = current();
+  if (!a) {
+    a = {time: now(), points: []};
+    anchors.push(a);
+  }
+  a.points.push({mode: e.button === 2 ? "drop" : mode, x: +x.toFixed(5), y: +y.toFixed(5)});
+  render();
+  message("已记录 " + stamp(a.time) + " 的标记。每个标记帧至少需要一个保留点。");
+};
+$("undo").onclick = () => {
+  const a = current();
+  if (!a) return;
+  a.points.pop();
+  if (!a.points.length) anchors.splice(anchors.indexOf(a), 1);
+  render();
+};
+$("start").onclick = () => {
+  video.pause();
+  if (ready()) { start = now(); render(); }
+};
+$("end").onclick = () => {
+  video.pause();
+  if (!ready()) return;
+  if (start === null || now() <= start || bridges.some(([a,b]) => start <= b && now() >= a)) {
+    message("先选起点，再选更晚的终点。区间不能重叠。");
+    return;
+  }
+  bridges.push([start, now()]);
+  start = null;
+  render();
+  message("已记录修补区间。");
+};
+$("export").onclick = () => {
+  const items = anchors.map(a => {
+    const xy = m => a.points.filter(p => p.mode === m).map(p => [p.x, p.y]);
+    return {time: a.time, keep: xy("keep"), drop: xy("drop")};
+  });
+  const missing = items.find(a => !a.keep.length);
+  if (missing) { go(missing.time); message("请在这一帧添加保留点。"); return; }
+  if (start !== null && !confirm("尚未选择终点，忽略未完成的区间并下载？")) return;
+  const data = JSON.stringify({anchors:items, bridges}, null, 2);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([data], {type:"application/json"}));
+  link.download = "points.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  message("已请求下载 points.json。请将它放到项目目录或在命令行指定下载路径。");
+};
+</script>
+</html>
